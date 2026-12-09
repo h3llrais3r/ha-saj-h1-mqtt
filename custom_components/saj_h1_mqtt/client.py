@@ -5,9 +5,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import asyncio
 from collections import OrderedDict
-import contextlib
 from datetime import datetime
-from random import random
+from random import random, randrange
 from struct import pack, unpack_from
 
 from pymodbus.client import AsyncModbusTcpClient
@@ -101,9 +100,10 @@ class SajH1MqttClient(SajH1Client):
             f"{BRAND.lower()}/{self.serial_number}/{MQTT_DATA_TRANSMISSION_RSP}"
         )
 
-        self.read_responses = OrderedDict()
-        self.write_responses = OrderedDict()
-        self.write_multiple_responses = OrderedDict()
+        self._active_request_ids: set[int] = set()
+        self._read_responses = OrderedDict()
+        self._write_responses = OrderedDict()
+        self._write_multiple_responses = OrderedDict()
 
         self.unsubscribe_callbacks = {}
 
@@ -139,26 +139,27 @@ class SajH1MqttClient(SajH1Client):
 
         # Create the MQTT data_transmission packets to send to the inverter
         packets: list[tuple[bytes, int]] = []
+        req_ids: list[int] = []
         chunk_idx = 0
-        while register_count > 0:
-            if register_chunks:
-                # If register_chunks are provided, we need to split the requests according to the chunks
-                reg_count = register_chunks[chunk_idx]
-                chunk_idx += 1
-            else:
-                # If no register_chunks are provided, split in chunks of max MODBUS_MAX_REGISTERS registers
-                reg_count = min(register_count, MODBUS_MAX_REGISTERS)
-            packet = self._create_mqtt_read_packet(register_start, reg_count)
-            packets.append(packet)
-            register_start += reg_count
-            register_count -= reg_count
         try:
+            while register_count > 0:
+                if register_chunks:
+                    # If register_chunks are provided, we need to split the requests according to the chunks
+                    reg_count = register_chunks[chunk_idx]
+                    chunk_idx += 1
+                else:
+                    # If no register_chunks are provided, split in chunks of max MODBUS_MAX_REGISTERS registers
+                    reg_count = min(register_count, MODBUS_MAX_REGISTERS)
+                packet = self._create_mqtt_read_packet(register_start, reg_count)
+                packets.append(packet)
+                req_ids.append(packet[1])
+                register_start += reg_count
+                register_count -= reg_count
+
             async with asyncio.timeout(timeout):
                 # Publish the packets
-                req_ids = []
                 for packet, req_id in packets:
-                    req_ids.append(req_id)
-                    self.read_responses[req_id] = None
+                    self._read_responses[req_id] = None
                     debug(
                         f"Publishing packet with request id: {f'{log_hex(req_id)}'}",
                         self._debug,
@@ -176,9 +177,9 @@ class SajH1MqttClient(SajH1Client):
                 # Wait for the answer packets
                 while True:
                     responses = OrderedDict(
-                        (k, self.read_responses[k])
+                        (k, self._read_responses[k])
                         for k in req_ids
-                        if k in self.read_responses
+                        if k in self._read_responses
                     )
                     # Check if all responses are returned
                     if all(responses.values()) is True:
@@ -204,11 +205,8 @@ class SajH1MqttClient(SajH1Client):
                 f"Could not publish {MQTT_DATA_TRANSMISSION} packets, reason: {ex}"
             )
             data = None
-
-        # Remove req_ids from self.read_responses
-        for req_id in req_ids:
-            with contextlib.suppress(KeyError):
-                del self.read_responses[req_id]
+        finally:
+            self._release_request_ids(req_ids)
 
         return data
 
@@ -222,11 +220,12 @@ class SajH1MqttClient(SajH1Client):
         debug(f"Writing register at {log_hex(register)}, value: {log_hex(value)}")
 
         # Create the MQTT data_transmission packet to send to the inverter
-        packet, req_id = self._create_mqtt_write_packet(register, value)
+        req_id: int | None = None
         try:
+            packet, req_id = self._create_mqtt_write_packet(register, value)
             async with asyncio.timeout(timeout):
                 # Publish packet
-                self.write_responses[req_id] = None
+                self._write_responses[req_id] = None
                 debug(
                     f"Publishing packet with request id: {f'{log_hex(req_id)}'}",
                     self._debug,
@@ -243,17 +242,17 @@ class SajH1MqttClient(SajH1Client):
                 # Wait for the answer packet
                 while True:
                     # Check if not None, as we can also get 0 as response
-                    if self.write_responses[req_id] is not None:
+                    if self._write_responses[req_id] is not None:
                         break
                     debug(
-                        f"Waiting for response with request id: {f'{log_hex(req_id)}' if self.write_responses[req_id] is None else ''}",
+                        f"Waiting for response with request id: {f'{log_hex(req_id)}' if self._write_responses[req_id] is None else ''}",
                         self._debug,
                     )
                     await asyncio.sleep(MQTT_WAIT_SLEEP_TIME)
                 debug("Response received", self._debug)
 
                 # Get the answer
-                data = self.write_responses[req_id]
+                data = self._write_responses[req_id]
         except TimeoutError:
             LOGGER.warning(
                 "Timeout error: the inverter did not answer in expected timeout"
@@ -264,10 +263,9 @@ class SajH1MqttClient(SajH1Client):
                 f"Could not publish {MQTT_DATA_TRANSMISSION} packets, reason: {ex}"
             )
             data = None
-
-        # Cleanup self.write_responses from request id generated in this method
-        with contextlib.suppress(KeyError):
-            del self.write_responses[req_id]
+        finally:
+            if req_id is not None:
+                self._release_request_ids([req_id])
 
         return data
 
@@ -285,11 +283,14 @@ class SajH1MqttClient(SajH1Client):
         )
 
         # Create the MQTT data_transmission packet to send to the inverter
-        packet, req_id = self._create_mqtt_write_multiple_packet(register_start, values)
+        req_id: int | None = None
         try:
+            packet, req_id = self._create_mqtt_write_multiple_packet(
+                register_start, values
+            )
             async with asyncio.timeout(timeout):
                 # Publish packet
-                self.write_multiple_responses[req_id] = None
+                self._write_multiple_responses[req_id] = None
                 debug(
                     f"Publishing packet with request id: {f'{log_hex(req_id)}'}",
                     self._debug,
@@ -306,17 +307,17 @@ class SajH1MqttClient(SajH1Client):
                 # Wait for the answer packet
                 while True:
                     # Check if not None, as we can also get 0 as response
-                    if self.write_multiple_responses[req_id] is not None:
+                    if self._write_multiple_responses[req_id] is not None:
                         break
                     debug(
-                        f"Waiting for response with request id: {f'{log_hex(req_id)}' if self.write_multiple_responses[req_id] is None else ''}",
+                        f"Waiting for response with request id: {f'{log_hex(req_id)}' if self._write_multiple_responses[req_id] is None else ''}",
                         self._debug,
                     )
                     await asyncio.sleep(MQTT_WAIT_SLEEP_TIME)
                 debug("Response received", self._debug)
 
                 # Get the answer
-                data = self.write_multiple_responses[req_id]
+                data = self._write_multiple_responses[req_id]
         except TimeoutError:
             LOGGER.warning(
                 "Timeout error: the inverter did not answer in expected timeout"
@@ -327,10 +328,9 @@ class SajH1MqttClient(SajH1Client):
                 f"Could not publish {MQTT_DATA_TRANSMISSION} packets, reason: {ex}"
             )
             data = None
-
-        # Cleanup self.write_responses from request id generated in this method
-        with contextlib.suppress(KeyError):
-            del self.write_multiple_responses[req_id]
+        finally:
+            if req_id is not None:
+                self._release_request_ids([req_id])
 
         return data
 
@@ -365,12 +365,12 @@ class SajH1MqttClient(SajH1Client):
         try:
             debug(f"Received {MQTT_DATA_TRANSMISSION_RSP} packet", self._debug)
             req_id, content = self._parse_packet(msg.payload)
-            if req_id in self.read_responses:
-                self.read_responses[req_id] = content
-            elif req_id in self.write_responses:
-                self.write_responses[req_id] = content
-            elif req_id in self.write_multiple_responses:
-                self.write_multiple_responses[req_id] = content
+            if req_id in self._read_responses:
+                self._read_responses[req_id] = content
+            elif req_id in self._write_responses:
+                self._write_responses[req_id] = content
+            elif req_id in self._write_multiple_responses:
+                self._write_multiple_responses[req_id] = content
             else:
                 debug("Response packet not expected, ignoring it", self._debug)
         except Exception as ex:  # noqa: BLE001
@@ -609,7 +609,7 @@ class SajH1MqttClient(SajH1Client):
         crc = computeCRC(content)
 
         # Assemble the modbus content into the mqtt packet framework
-        req_id = int(random() * 65536)
+        req_id = self._allocate_request_id()
         rand = int(random() * 65536)
         packet = pack(">HBBH", req_id, 0x58, 0xC9, rand) + content + pack(">H", crc)
 
@@ -624,6 +624,28 @@ class SajH1MqttClient(SajH1Client):
         debug(f"Final packet: {':'.join(f'{b:02x}' for b in packet)}", self._debug)
 
         return packet, req_id
+
+    def _allocate_request_id(self) -> int:
+        """Allocate a random request ID that is not currently in use."""
+        # Get a nonzero 16-bit request ID (max 0xFFFF) -> range: 1-65535
+        req_id = randrange(1, 65536)
+        for _ in range(65535):
+            if req_id not in self._active_request_ids:
+                self._active_request_ids.add(req_id)
+                return req_id
+            # Increment the request ID and wrap around if necessary
+            # Keep IDs in the nonzero 16-bit range (1-65535), wrapping 65535 to 1
+            req_id = req_id % 65535 + 1
+
+        raise RuntimeError("No MQTT packet request IDs available")
+
+    def _release_request_ids(self, req_ids: list[int]) -> None:
+        """Release response state for completed or timed-out requests."""
+        for req_id in req_ids:
+            self._active_request_ids.discard(req_id)
+            self._read_responses.pop(req_id, None)
+            self._write_responses.pop(req_id, None)
+            self._write_multiple_responses.pop(req_id, None)
 
 
 class SajH1ModbusClient(SajH1Client):
