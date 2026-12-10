@@ -8,7 +8,7 @@ from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .client import SajH1Client
 from .const import DOMAIN, LOGGER
@@ -101,7 +101,10 @@ class SajH1MqttDataCoordinator(DataUpdateCoordinator, ABC):
         if not self.ready:
             LOGGER.debug(f"Skipping data fetching, {self.name} not ready yet")
             return None
-        return await self._async_fetch_data()
+        data = await self._async_fetch_data()
+        if data is None:
+            raise UpdateFailed("Error while fetching data from the inverter")
+        return data
 
 
 class SajH1MqttRealtimeDataCoordinator(SajH1MqttDataCoordinator):
