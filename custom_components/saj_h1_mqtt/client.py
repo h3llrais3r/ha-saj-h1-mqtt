@@ -196,13 +196,13 @@ class SajH1MqttClient(SajH1Client):
                 for response in responses.values():
                     data += response
         except TimeoutError:
-            LOGGER.warning(
-                "Timeout error: the inverter did not answer in the expected timeout"
+            LOGGER.error(
+                f"Timeout while reading registers at {log_hex(register_start)}, length: {log_hex(reg_count)}"
             )
             data = None
         except HomeAssistantError as ex:
-            LOGGER.warning(
-                f"Could not publish {MQTT_DATA_TRANSMISSION} packets, reason: {ex}"
+            LOGGER.error(
+                f"Failed to read registers at {log_hex(register_start)}, length: {log_hex(reg_count)}, error: {ex}"
             )
             data = None
         finally:
@@ -254,13 +254,11 @@ class SajH1MqttClient(SajH1Client):
                 # Get the answer
                 data = self._write_responses[req_id]
         except TimeoutError:
-            LOGGER.warning(
-                "Timeout error: the inverter did not answer in expected timeout"
-            )
+            LOGGER.error(f"Timeout while writing register at {log_hex(register)}")
             data = None
         except HomeAssistantError as ex:
-            LOGGER.warning(
-                f"Could not publish {MQTT_DATA_TRANSMISSION} packets, reason: {ex}"
+            LOGGER.error(
+                f"Failed to write register at {log_hex(register)}, error: {ex}"
             )
             data = None
         finally:
@@ -319,13 +317,13 @@ class SajH1MqttClient(SajH1Client):
                 # Get the answer
                 data = self._write_multiple_responses[req_id]
         except TimeoutError:
-            LOGGER.warning(
-                "Timeout error: the inverter did not answer in expected timeout"
+            LOGGER.error(
+                f"Timeout while writing registers at {log_hex(register_start)}"
             )
             data = None
         except HomeAssistantError as ex:
-            LOGGER.warning(
-                f"Could not publish {MQTT_DATA_TRANSMISSION} packets, reason: {ex}"
+            LOGGER.error(
+                f"Failed to write registers at {log_hex(register_start)}, error: {ex}"
             )
             data = None
         finally:
