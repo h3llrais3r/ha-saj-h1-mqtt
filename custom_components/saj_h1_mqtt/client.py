@@ -20,11 +20,12 @@ from homeassistant.exceptions import HomeAssistantError
 from .const import (
     BRAND,
     LOGGER,
+    MODBUS_DATA_TRANSMISSION_TIMEOUT,
     MODBUS_DEVICE_ADDRESS,
+    MODBUS_MAX_ATTEMPTS,
     MODBUS_MAX_REGISTERS,
     MODBUS_READ_ERROR,
     MODBUS_READ_REQUEST,
-    MODBUS_RETRY_COUNT,
     MODBUS_RETRY_DELAY,
     MODBUS_TIMEOUT,
     MODBUS_WRITE_ERROR,
@@ -137,11 +138,12 @@ class SajH1MqttClient(SajH1Client):
             f"Reading registers at {log_hex(register_start)}, length: {log_hex(register_count)}"
         )
 
-        # Create the MQTT data_transmission packets to send to the inverter
+        data: bytearray | None = None
         packets: list[tuple[bytes, int]] = []
         req_ids: list[int] = []
         chunk_idx = 0
         try:
+            # Create the MQTT data_transmission packets to send to the inverter
             while register_count > 0:
                 if register_chunks:
                     # If register_chunks are provided, we need to split the requests according to the chunks
@@ -219,9 +221,10 @@ class SajH1MqttClient(SajH1Client):
         """Write a register value to the inverter."""
         debug(f"Writing register at {log_hex(register)}, value: {log_hex(value)}")
 
-        # Create the MQTT data_transmission packet to send to the inverter
+        data: int | None = None
         req_id: int | None = None
         try:
+            # Create the MQTT data_transmission packet to send to the inverter
             packet, req_id = self._create_mqtt_write_packet(register, value)
             async with asyncio.timeout(timeout):
                 # Publish packet
@@ -280,9 +283,10 @@ class SajH1MqttClient(SajH1Client):
             f"Writing register(s) at {log_hex(register_start)}, length: {log_hex(count)}, values: {hex_values}"
         )
 
-        # Create the MQTT data_transmission packet to send to the inverter
+        data: int | None = None
         req_id: int | None = None
         try:
+            # Create the MQTT data_transmission packet to send to the inverter
             packet, req_id = self._create_mqtt_write_multiple_packet(
                 register_start, values
             )
@@ -672,7 +676,10 @@ class SajH1ModbusClient(SajH1Client):
     async def connect(self) -> None:
         """Connect to modbus."""
         self._client = AsyncModbusTcpClient(
-            host=self.host, port=self.port, timeout=MODBUS_TIMEOUT
+            host=self.host,
+            port=self.port,
+            timeout=MODBUS_TIMEOUT,
+            retries=0,  # each call is a single attempt
         )
         try:
             if await self._client.connect():
@@ -715,132 +722,160 @@ class SajH1ModbusClient(SajH1Client):
         You can also specify the register_chunks, so you can group the registers that belong together.
         It returns None in case data could not be retrieved.
         """
-        async with self._lock:
-            debug(
-                f"Reading registers at {log_hex(register_start)}, length: {log_hex(register_count)}"
-            )
+        debug(
+            f"Reading registers at {log_hex(register_start)}, length: {log_hex(register_count)}"
+        )
 
-            data = bytearray()
-            chunk_idx = 0
-            while register_count > 0:
-                if register_chunks:
-                    # If register_chunks are provided, we need to split the requests according to the chunks
-                    reg_count = register_chunks[chunk_idx]
-                else:
-                    # If no register_chunks are provided, split in chunks of max MODBUS_MAX_REGISTERS registers
-                    reg_count = min(register_count, MODBUS_MAX_REGISTERS)
-                chunk_idx += 1
+        data: bytearray | None = None
+        try:
+            debug("Acquiring modbus lock to read registers", self._debug)
+            async with self._lock:
+                debug("Acquired modbus lock to read registers", self._debug)
+                async with asyncio.timeout(MODBUS_DATA_TRANSMISSION_TIMEOUT):
+                    data = bytearray()
+                    chunk_idx = 0
+                    while register_count > 0:
+                        if register_chunks:
+                            # If register_chunks are provided, we need to split the requests according to the chunks
+                            reg_count = register_chunks[chunk_idx]
+                        else:
+                            # If no register_chunks are provided, split in chunks of max MODBUS_MAX_REGISTERS registers
+                            reg_count = min(register_count, MODBUS_MAX_REGISTERS)
+                        chunk_idx += 1
 
-                # Read the registers, with retries in case of modbus errors
-                debug(
-                    f"Reading register chunk {chunk_idx} at {log_hex(register_start)}, length: {log_hex(reg_count)}"
-                )
-                for attempt in range(MODBUS_RETRY_COUNT):
-                    try:
-                        response = await self._client.read_holding_registers(
-                            address=register_start,
-                            count=reg_count,
-                            device_id=MODBUS_DEVICE_ADDRESS,
+                        # Read the registers
+                        debug(
+                            f"Reading register chunk {chunk_idx} at {log_hex(register_start)}, length: {log_hex(reg_count)}"
                         )
-                        debug(f"Modbus response: {response}", self._debug)
-                        if not response.isError():
+                        for attempt in range(MODBUS_MAX_ATTEMPTS):
+                            try:
+                                response = await self._client.read_holding_registers(
+                                    address=register_start,
+                                    count=reg_count,
+                                    device_id=MODBUS_DEVICE_ADDRESS,
+                                )
+                                debug(f"Modbus response: {response}", self._debug)
+                                if not response.isError():
+                                    break
+
+                                debug(
+                                    f"Modbus error: {response.exception_code}, attempt {attempt + 1}/{MODBUS_MAX_ATTEMPTS}",
+                                    self._debug,
+                                )
+                            except ModbusException as ex:
+                                debug(
+                                    f"Modbus exception: {ex}, attempt {attempt + 1}/{MODBUS_MAX_ATTEMPTS}",
+                                    self._debug,
+                                )
+
+                            await asyncio.sleep(MODBUS_RETRY_DELAY)
+                        else:
+                            LOGGER.error(
+                                f"Failed to read registers at {log_hex(register_start)}, length: {log_hex(reg_count)}"
+                            )
+                            data = None
                             break
 
-                        debug(
-                            f"Modbus error: {response.exception_code}, attempt {attempt + 1}/{MODBUS_RETRY_COUNT}",
-                            self._debug,
-                        )
+                        # Register chunk read, append the values to the data bytearray
+                        for value in response.registers:
+                            data.extend(value.to_bytes(2, byteorder="big"))
 
-                    except ModbusException as ex:
-                        debug(
-                            f"Modbus exception: {ex}, attempt {attempt + 1}/{MODBUS_RETRY_COUNT}",
-                            self._debug,
-                        )
+                        # Update the register_start and register_count for the next chunk
+                        register_start += reg_count
+                        register_count -= reg_count
 
-                    await asyncio.sleep(MODBUS_RETRY_DELAY)
-                else:
-                    LOGGER.error(
-                        f"Failed to read registers at {log_hex(register_start)}, length: {log_hex(reg_count)}"
-                    )
-                    data = None
-                    break  # in case of failure, break the while loop and return None
+                    # Small wait until next request/response
+                    if self._wait:
+                        await asyncio.sleep(self._wait)
+        except TimeoutError:
+            LOGGER.error(
+                f"Timeout while reading registers at {log_hex(register_start)}, length: {log_hex(register_count)}"
+            )
+            data = None
+        except ModbusException as ex:
+            LOGGER.error(
+                f"Modbus exception while reading registers at {log_hex(register_start)}, length: {log_hex(register_count)}: {ex}"
+            )
+            data = None
 
-                # Register chunk read, append the values to the data bytearray
-                for value in response.registers:
-                    data.extend(value.to_bytes(2, byteorder="big"))
-
-                # Update the register_start and register_count for the next chunk
-                register_start += reg_count
-                register_count -= reg_count
-
-            # Small wait until next request/response
-            if self._wait:
-                await asyncio.sleep(self._wait)
-
-            return data
+        return data
 
     async def write_register(self, register: int, value: int) -> int | None:
         """Write a register value to the inverter."""
-        async with self._lock:
-            debug(f"Writing register at {log_hex(register)}, value: {log_hex(value)}")
+        debug(f"Writing register at {log_hex(register)}, value: {log_hex(value)}")
 
-            data: int | None = None
-            try:
-                response = await self._client.write_register(
-                    address=register, value=value, device_id=MODBUS_DEVICE_ADDRESS
-                )
-                debug(f"Modbus response: {response}", self._debug)
-                if response.isError():
-                    LOGGER.error(
-                        f"Failed to write register at {log_hex(register)}: modbus error {response.exception_code}"
+        data: int | None = None
+        try:
+            debug("Acquiring modbus lock to write register", self._debug)
+            async with self._lock:
+                debug("Acquired modbus lock to write register", self._debug)
+                async with asyncio.timeout(MODBUS_DATA_TRANSMISSION_TIMEOUT):
+                    response = await self._client.write_register(
+                        address=register,
+                        value=value,
+                        device_id=MODBUS_DEVICE_ADDRESS,
                     )
-                    data = None
-                else:
-                    data = response.registers[0]  # the value written to the register
+                    debug(f"Modbus response: {response}", self._debug)
+                    if response.isError():
+                        LOGGER.error(
+                            f"Failed to write register at {log_hex(register)}: modbus error {response.exception_code}"
+                        )
+                        data = None
+                    else:
+                        data = response.registers[0]  # the value written to the register
 
-            except ModbusException as ex:
-                LOGGER.error(f"Modbus exception: {ex}")
-                data = None
+                    # Small delay until next request/response
+                    if self._wait:
+                        await asyncio.sleep(self._wait)
+        except TimeoutError:
+            LOGGER.error(f"Timeout while writing register at {log_hex(register)}")
+            data = None
+        except ModbusException as ex:
+            LOGGER.error(f"Modbus exception: {ex}")
+            data = None
 
-            # Small delay until next request/response
-            if self._wait:
-                await asyncio.sleep(self._wait)
-
-            return data
+        return data
 
     async def write_registers(
         self, register_start: int, values: list[int]
     ) -> int | None:
         """Write multiple register values to the inverter."""
-        async with self._lock:
-            count = len(values)
-            hex_values = ", ".join(log_hex(v) for v in values)
-            debug(
-                f"Writing register(s) at {log_hex(register_start)}, length: {log_hex(count)}, values: {hex_values}"
-            )
+        count = len(values)
+        hex_values = ", ".join(log_hex(v) for v in values)
+        debug(
+            f"Writing register(s) at {log_hex(register_start)}, length: {log_hex(count)}, values: {hex_values}"
+        )
 
-            data: int | None = None
-            try:
-                response = await self._client.write_registers(
-                    address=register_start,
-                    values=values,
-                    device_id=MODBUS_DEVICE_ADDRESS,
-                )
-                debug(f"Modbus response: {response}", self._debug)
-                if response.isError():
-                    LOGGER.error(
-                        f"Failed to write registers at {log_hex(register_start)}: modbus error {response.exception_code}"
+        data: int | None = None
+        try:
+            debug("Acquiring modbus lock to write registers", self._debug)
+            async with self._lock:
+                debug("Acquired modbus lock to write registers", self._debug)
+                async with asyncio.timeout(MODBUS_DATA_TRANSMISSION_TIMEOUT):
+                    response = await self._client.write_registers(
+                        address=register_start,
+                        values=values,
+                        device_id=MODBUS_DEVICE_ADDRESS,
                     )
-                    data = None
-                else:
-                    data = response.count  # number of registers written
+                    debug(f"Modbus response: {response}", self._debug)
+                    if response.isError():
+                        LOGGER.error(
+                            f"Failed to write registers at {log_hex(register_start)}: modbus error {response.exception_code}"
+                        )
+                        data = None
+                    else:
+                        data = response.count  # number of registers written
 
-            except ModbusException as ex:
-                LOGGER.error(f"Modbus exception: {ex}")
-                data = None
+                    # Small delay until next request/response
+                    if self._wait:
+                        await asyncio.sleep(self._wait)
+        except TimeoutError:
+            LOGGER.error(
+                f"Timeout while writing registers at {log_hex(register_start)}"
+            )
+            data = None
+        except ModbusException as ex:
+            LOGGER.error(f"Modbus exception: {ex}")
+            data = None
 
-            # Small delay until next request/response
-            if self._wait:
-                await asyncio.sleep(self._wait)
-
-            return data
+        return data

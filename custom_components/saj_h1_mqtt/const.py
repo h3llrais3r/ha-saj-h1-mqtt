@@ -60,9 +60,10 @@ PROTOCOL_MQTT = "mqtt"
 PROTOCOL_MODBUS = "modbus"
 
 # Modbus constants
-MODBUS_RETRY_COUNT = 3
+MODBUS_MAX_ATTEMPTS = 2
 MODBUS_RETRY_DELAY = 0.05  # time in seconds
 MODBUS_TIMEOUT = 5  # time in seconds
+MODBUS_DATA_TRANSMISSION_TIMEOUT = 10  # time in seconds
 MODBUS_MAX_REGISTERS = 0x64  # absolute max is 123 (0x7b) registers (over mqtt), 125 (0x7d) registers (over modbus) per query
 MODBUS_DEVICE_ADDRESS = 0x01
 MODBUS_READ_REQUEST = 0x03
@@ -93,8 +94,8 @@ MQTT_RETAIN = False
 MQTT_ENCODING = None
 MQTT_DATA_TRANSMISSION = "data_transmission"
 MQTT_DATA_TRANSMISSION_RSP = "data_transmission_rsp"
-MQTT_DATA_TRANSMISSION_TIMEOUT = 10
-MQTT_WAIT_SLEEP_TIME = 0.05  # time in s
+MQTT_DATA_TRANSMISSION_TIMEOUT = 10  # time in seconds
+MQTT_WAIT_SLEEP_TIME = 0.05  # time in seconds
 
 # Default constants
 DEFAULT_MODBUS_PORT = 502
