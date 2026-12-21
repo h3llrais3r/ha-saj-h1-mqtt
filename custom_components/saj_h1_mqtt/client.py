@@ -141,22 +141,23 @@ class SajH1MqttClient(SajH1Client):
         data: bytearray | None = None
         packets: list[tuple[bytes, int]] = []
         req_ids: list[int] = []
+        remaining_reg_count = register_count
         chunk_idx = 0
         try:
             # Create the MQTT data_transmission packets to send to the inverter
-            while register_count > 0:
+            while remaining_reg_count > 0:
                 if register_chunks:
                     # If register_chunks are provided, we need to split the requests according to the chunks
                     reg_count = register_chunks[chunk_idx]
                     chunk_idx += 1
                 else:
                     # If no register_chunks are provided, split in chunks of max MODBUS_MAX_REGISTERS registers
-                    reg_count = min(register_count, MODBUS_MAX_REGISTERS)
+                    reg_count = min(remaining_reg_count, MODBUS_MAX_REGISTERS)
                 packet = self._create_mqtt_read_packet(register_start, reg_count)
                 packets.append(packet)
                 req_ids.append(packet[1])
                 register_start += reg_count
-                register_count -= reg_count
+                remaining_reg_count -= reg_count
 
             async with asyncio.timeout(timeout):
                 # Publish the packets
@@ -197,6 +198,13 @@ class SajH1MqttClient(SajH1Client):
                 data = bytearray()
                 for response in responses.values():
                     data += response
+
+                # Check if the response byte count matches
+                if data is not None and len(data) != register_count * 2:
+                    LOGGER.error(
+                        f"Unexpected response byte count: expected {register_count * 2}, received {len(data)}"
+                    )
+                    data = None
         except TimeoutError:
             LOGGER.error(
                 f"Timeout while reading registers at {log_hex(register_start)}, length: {log_hex(reg_count)}"
@@ -713,6 +721,7 @@ class SajH1ModbusClient(SajH1Client):
         register_start: int,
         register_count: int,
         register_chunks: list[int] | None = None,
+        timeout: int = MODBUS_DATA_TRANSMISSION_TIMEOUT,
     ) -> bytearray | None:
         """Read 1 or more registers from the inverter.
 
@@ -727,20 +736,21 @@ class SajH1ModbusClient(SajH1Client):
         )
 
         data: bytearray | None = None
+        remaining_reg_count = register_count
         try:
             debug("Acquiring modbus lock to read registers", self._debug)
             async with self._lock:
                 debug("Acquired modbus lock to read registers", self._debug)
-                async with asyncio.timeout(MODBUS_DATA_TRANSMISSION_TIMEOUT):
+                async with asyncio.timeout(timeout):
                     data = bytearray()
                     chunk_idx = 0
-                    while register_count > 0:
+                    while remaining_reg_count > 0:
                         if register_chunks:
                             # If register_chunks are provided, we need to split the requests according to the chunks
                             reg_count = register_chunks[chunk_idx]
                         else:
                             # If no register_chunks are provided, split in chunks of max MODBUS_MAX_REGISTERS registers
-                            reg_count = min(register_count, MODBUS_MAX_REGISTERS)
+                            reg_count = min(remaining_reg_count, MODBUS_MAX_REGISTERS)
                         chunk_idx += 1
 
                         # Read the registers
@@ -755,13 +765,13 @@ class SajH1ModbusClient(SajH1Client):
                                     device_id=MODBUS_DEVICE_ADDRESS,
                                 )
                                 debug(f"Modbus response: {response}", self._debug)
-                                if not response.isError():
+                                if response.isError():
+                                    debug(
+                                        f"Modbus error: {response.exception_code}, attempt {attempt + 1}/{MODBUS_MAX_ATTEMPTS}",
+                                        self._debug,
+                                    )
+                                else:
                                     break
-
-                                debug(
-                                    f"Modbus error: {response.exception_code}, attempt {attempt + 1}/{MODBUS_MAX_ATTEMPTS}",
-                                    self._debug,
-                                )
                             except ModbusException as ex:
                                 debug(
                                     f"Modbus exception: {ex}, attempt {attempt + 1}/{MODBUS_MAX_ATTEMPTS}",
@@ -780,13 +790,20 @@ class SajH1ModbusClient(SajH1Client):
                         for value in response.registers:
                             data.extend(value.to_bytes(2, byteorder="big"))
 
-                        # Update the register_start and register_count for the next chunk
+                        # Update the register_start and remaining register count
                         register_start += reg_count
-                        register_count -= reg_count
+                        remaining_reg_count -= reg_count
 
                     # Small wait until next request/response
                     if self._wait:
                         await asyncio.sleep(self._wait)
+
+                    # Check if the response byte count matches
+                    if data is not None and len(data) != register_count * 2:
+                        LOGGER.error(
+                            f"Unexpected response byte count: expected {register_count * 2}, received {len(data)}"
+                        )
+                        data = None
         except TimeoutError:
             LOGGER.error(
                 f"Timeout while reading registers at {log_hex(register_start)}, length: {log_hex(register_count)}"
@@ -800,7 +817,12 @@ class SajH1ModbusClient(SajH1Client):
 
         return data
 
-    async def write_register(self, register: int, value: int) -> int | None:
+    async def write_register(
+        self,
+        register: int,
+        value: int,
+        timeout: int = MODBUS_DATA_TRANSMISSION_TIMEOUT,
+    ) -> int | None:
         """Write a register value to the inverter."""
         debug(f"Writing register at {log_hex(register)}, value: {log_hex(value)}")
 
@@ -809,7 +831,7 @@ class SajH1ModbusClient(SajH1Client):
             debug("Acquiring modbus lock to write register", self._debug)
             async with self._lock:
                 debug("Acquired modbus lock to write register", self._debug)
-                async with asyncio.timeout(MODBUS_DATA_TRANSMISSION_TIMEOUT):
+                async with asyncio.timeout(timeout):
                     response = await self._client.write_register(
                         address=register,
                         value=value,
@@ -822,7 +844,7 @@ class SajH1ModbusClient(SajH1Client):
                         )
                         data = None
                     else:
-                        data = response.registers[0]  # the value written to the register
+                        data = response.registers[0]  # the written value
 
                     # Small delay until next request/response
                     if self._wait:
@@ -837,7 +859,10 @@ class SajH1ModbusClient(SajH1Client):
         return data
 
     async def write_registers(
-        self, register_start: int, values: list[int]
+        self,
+        register_start: int,
+        values: list[int],
+        timeout: int = MODBUS_DATA_TRANSMISSION_TIMEOUT,
     ) -> int | None:
         """Write multiple register values to the inverter."""
         count = len(values)
@@ -851,7 +876,7 @@ class SajH1ModbusClient(SajH1Client):
             debug("Acquiring modbus lock to write registers", self._debug)
             async with self._lock:
                 debug("Acquired modbus lock to write registers", self._debug)
-                async with asyncio.timeout(MODBUS_DATA_TRANSMISSION_TIMEOUT):
+                async with asyncio.timeout(timeout):
                     response = await self._client.write_registers(
                         address=register_start,
                         values=values,
